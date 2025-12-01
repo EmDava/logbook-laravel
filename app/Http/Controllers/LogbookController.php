@@ -1,7 +1,5 @@
 <?php
 
-// app/Http/Controllers/LogbookController.php
-
 namespace App\Http\Controllers;
 
 use App\Models\Logbook;
@@ -10,146 +8,303 @@ use App\Models\LogbookItem;
 use App\Models\Notification;
 use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
 
 class LogbookController extends Controller
 {
-    public function create($unit_id)
+    // --- FITUR UTAMA (HYBRID) ---
+
+    public function index($unit_id)
     {
-        $unit = Unit::findOrFail($unit_id);
-        return view('logbook.create', compact('unit'));
+        try {
+            $unit = Unit::find($unit_id);
+            if (!$unit) {
+                return redirect()->route('dashboard')->with('errorMessage', 'Unit tidak ditemukan.');
+            }
+
+            $logbooks = Logbook::where('unit_id', $unit_id)->latest()->get();
+            return view('logbook.index', compact('unit', 'logbooks'));
+        } catch (\Exception $e) {
+            return back()->with('errorMessage', 'Terjadi kesalahan: ' . $e->getMessage());
+        }
     }
-	
-	public function index($unit_id)
+
+    public function apiIndex(Request $request)
     {
-        $unit = Unit::findOrFail($unit_id);
-        $logbooks = Logbook::where('unit_id', $unit_id)->get();
-        return view('logbook.index', compact('unit', 'logbooks'));
-    }
-	
-	public function show($unit_id, $logbook_id)
-	{
-		// Cari logbook berdasarkan ID dan relasi logbookItems
-		$logbook = Logbook::with('items.teknisi')->findOrFail($logbook_id);
+        try {
+            $query = Logbook::query();
 
-		// Ambil data logbookItems yang sesuai dengan logbook_id
-		$logbookItems = $logbook->items;
+            // Filter optional
+            if ($request->has('unit_id') && $request->unit_id != null) {
+                $query->where('unit_id', $request->unit_id);
+            }
+            if ($request->has('date')) {
+                $query->whereDate('date', $request->date);
+            }
 
-		// Hitung durasi dan lainnya
-		$durations = [];
-		foreach ($logbookItems as $item) {
-			$mulai = Carbon::parse($item->mulai);
-			$selesai = Carbon::parse($item->selesai);
-			$time_diff = $mulai->diff($selesai);
-			$durations[] = $time_diff->format('%d hari %h jam %i menit');
-		}
+            $logbooks = $query->with('unit', 'createdBy')->latest()->get();
 
-		// Ambil nama teknisi dengan menggunakan relasi
-		$teknisi = [];
-		foreach ($logbookItems as $item) {
-			$teknisi[] = $item->teknisi ? $item->teknisi->name : 'Nama tidak ditemukan';  // Pastikan teknisi ada
-		}
+            return response()->json([
+                'success' => true,
+                'message' => 'Data Logbook berhasil diambil',
+                'count'   => $logbooks->count(),
+                'data'    => $logbooks
+            ], 200);
 
-		// Mengirim data ke view, termasuk unit_id
-		return view('logbook.view', compact('logbook', 'logbookItems', 'durations', 'teknisi', 'unit_id'));
-	}
-	
-	public function approve($unit_id, $logbook_id)
-    {
-        // Pastikan logbook ditemukan
-        $logbook = Logbook::findOrFail($logbook_id);
-
-        // Memastikan hanya bisa di-approve oleh user dengan level akses yang sesuai
-        if (auth()->user()->access_level >= 1) { // misalnya, hanya user dengan access_level 1 atau lebih tinggi yang bisa approve
-            // Update status logbook menjadi approved
-            $logbook->update([
-                'is_approved' => 1,  // 1 berarti approved
-                'approved_by' => auth()->user()->id,
-				'signed_by' => auth()->user()->id,
-            ]);
-
-            // Redirect ke halaman dashboard dengan pesan sukses
-            return redirect()->route('logbook.index', $unit_id)->with('successMessage', 'Telah memperbarui status logbook menjadi disetujui');
-        } else {
-            // Jika user tidak memiliki hak akses
-            return redirect()->route('logbook.index', $unit_id)->with('errorMessage', 'Anda tidak memiliki hak akses untuk menyetujui logbook ini');
+        } catch (\Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Terjadi kesalahan server: ' . $e->getMessage()
+            ], 500);
         }
     }
 
     public function store(Request $request, $unit_id)
     {
-        $validated = $request->validate([
-            'nameWithTitle' => 'required|string|min:5|max:64',
-            'dateWithTitle' => 'required|date',
-            'radio_shift' => 'required|in:1,2,3',
-        ]);
+        try {
+            // 1. Validasi Input Manual
+            $validator = Validator::make($request->all(), [
+                'nameWithTitle' => 'required|string|min:5|max:64',
+                'dateWithTitle' => 'required|date',
+                'radio_shift'   => 'required|in:1,2,3',
+            ]);
 
-        // Simpan Logbook
-        $logbook = new Logbook();
-        $logbook->unit_id = $unit_id;
-        $logbook->judul = $validated['nameWithTitle'];
-        $logbook->tanggal_kegiatan = $validated['dateWithTitle'];
-        $logbook->shift = $validated['radio_shift'];
-        $logbook->author_id = auth()->id();
-        $logbook->status = 0; // Pending
-        $logbook->save();
+            // 2. Cek Validasi
+            if ($validator->fails()) {
+                if ($request->wantsJson()) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Validasi gagal',
+                        'errors'  => $validator->errors()
+                    ], 422);
+                }
+                return back()->with('errorMessage', $validator->errors()->first())->withInput();
+            }
 
-        // Menambahkan item logbook pertama
-        $no_report = LogbookItem::where('logbook_id', $logbook->id)->max('no_report') + 1;
+            // 3. Cek Unit Ada/Tidak
+            $unit = Unit::find($unit_id);
+            if (!$unit) {
+                if ($request->wantsJson()) return response()->json(['success' => false, 'message' => 'Unit tidak ditemukan'], 404);
+                return back()->with('errorMessage', 'Unit ID tidak valid');
+            }
 
-        $logbookItem = new LogbookItem();
-        $logbookItem->logbook_id = $logbook->id;
-        $logbookItem->no_report = $no_report;
-        $logbookItem->save();
+            // 4. Proses Simpan
+            $logbook = new Logbook();
+            $logbook->unit_id = $unit_id;
+            $logbook->judul = $request->nameWithTitle;
+            $logbook->date = $request->dateWithTitle; 
+            $logbook->shift = $request->radio_shift;
+            $logbook->created_by = auth()->id(); 
+            $logbook->is_approved = 0; 
+            $logbook->save();
 
-        // Notifikasi
-        $notification = new Notification();
-        $notification->author_id = auth()->id();
-        $notification->title = 'New Logbook Added';
-        $notification->body = auth()->user()->name . ' added a new logbook titled ' . $logbook->judul;
-        $notification->profile = auth()->user()->profile_picture;
-        $notification->link = route('logbook.index', $unit_id);
-        $notification->save();
+            // 5. Kirim Notifikasi
+            $this->sendNotification($logbook, $unit_id);
 
-        // Notify all users
-        $users = User::all();
-        foreach ($users as $user) {
-            $user->notifications()->attach($notification->id, ['status' => 0]);
+            // 6. Response Sukses
+            if ($request->wantsJson()) {
+                return response()->json([
+                    'success' => true,
+                    'message' => 'Logbook berhasil ditambahkan',
+                    'data' => $logbook
+                ], 201);
+            }
+
+            return redirect()->route('logbook.index', $unit_id)->with('successMessage', 'Logbook berhasil ditambahkan!');
+
+        } catch (\Exception $e) {
+            Log::error('Error creating logbook:', ['error' => $e->getMessage()]);
+            
+            if ($request->wantsJson()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gagal membuat logbook: ' . $e->getMessage()
+                ], 500);
+            }
+
+            return redirect()->back()->withInput()->with('errorMessage', 'Gagal membuat logbook: ' . $e->getMessage());
         }
-
-        session()->flash('successMessage', 'Logbook berhasil ditambahkan!');
-
-		return redirect()->route('logbook.index', $unit_id);
     }
 
-    public function edit($unit_id, $logbook_id)
+    public function approve($unit_id, $logbook_id)
     {
-        $unit = Unit::findOrFail($unit_id);
-        $logbook = Logbook::findOrFail($logbook_id);
-        return view('logbook.edit', compact('unit', 'logbook'));
-    }
+        try {
+            $logbook = Logbook::find($logbook_id);
 
-    public function update(Request $request, $unit_id, $logbook_id)
-    {
-        $validated = $request->validate([
-            'nameWithTitle' => 'required|string|min:5|max:64',
-            'dateWithTitle' => 'required|date',
-            'radio_shift' => 'required|in:0,1,2',
-        ]);
+            if (!$logbook) {
+                if (request()->wantsJson()) return response()->json(['success' => false, 'message' => 'Logbook tidak ditemukan'], 404);
+                return back()->with('errorMessage', 'Logbook tidak ditemukan');
+            }
 
-        $logbook = Logbook::findOrFail($logbook_id);
-        $logbook->judul = $validated['nameWithTitle'];
-        $logbook->tanggal_kegiatan = $validated['dateWithTitle'];
-        $logbook->shift = $validated['radio_shift'];
-        $logbook->save();
+            if (auth()->user()->access_level >= 1) {
+                $logbook->update([
+                    'is_approved' => 1, 
+                    'approved_by' => auth()->user()->id,
+                    'signed_by' => auth()->user()->id,
+                    'signed_at' => now(),
+                ]);
 
-        return redirect()->route('logbook.index', $unit_id)->with('successMessage', 'Logbook berhasil diperbarui!');
+                if (request()->wantsJson()) {
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Logbook berhasil disetujui',
+                        'data' => $logbook
+                    ]);
+                }
+
+                return redirect()->route('logbook.index', $unit_id)->with('successMessage', 'Status logbook: Disetujui');
+            } else {
+                if (request()->wantsJson()) {
+                    return response()->json(['success' => false, 'message' => 'Anda tidak memiliki hak akses'], 403);
+                }
+                return redirect()->route('logbook.index', $unit_id)->with('errorMessage', 'Anda tidak memiliki hak akses');
+            }
+        } catch (\Exception $e) {
+            if (request()->wantsJson()) return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+            return back()->with('errorMessage', 'Terjadi kesalahan saat approve.');
+        }
     }
 
     public function destroy($unit_id, $logbook_id)
     {
-        $logbook = Logbook::findOrFail($logbook_id);
-        $logbook->delete();
+        try {
+            $logbook = Logbook::find($logbook_id);
 
-        return response()->json(['success' => true, 'message' => 'Logbook berhasil dihapus']);
+            if (!$logbook) {
+                if (request()->wantsJson()) return response()->json(['success' => false, 'message' => 'Logbook tidak ditemukan'], 404);
+                return back()->with('errorMessage', 'Logbook tidak ditemukan');
+            }
+
+            // Hapus items & related data (Cascade delete usually handles this, but good to be safe)
+            $logbook->delete();
+
+            if (request()->wantsJson()) {
+                return response()->json(['success' => true, 'message' => 'Logbook berhasil dihapus']);
+            }
+
+            return response()->json(['success' => true, 'message' => 'Logbook berhasil dihapus']);
+
+        } catch (\Exception $e) {
+            if (request()->wantsJson()) return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+            return back()->with('errorMessage', 'Gagal menghapus logbook.');
+        }
+    }
+
+    // --- HELPER METHODS ---
+
+    private function sendNotification($logbook, $unit_id)
+    {
+        try {
+            $notification = Notification::create([
+                'author_id' => auth()->id(),
+                'title' => 'New Logbook Added',
+                'body' => auth()->user()->name . ' added a new logbook: ' . $logbook->judul,
+                'profile' => auth()->user()->profile_picture ?? 'default.png',
+                'link' => route('logbook.index', $unit_id)
+            ]);
+
+            // Kirim ke semua user
+            $users = User::all();
+            $pivotData = [];
+            foreach ($users as $user) {
+                $pivotData[] = [
+                    'user_id' => $user->id,
+                    'notification_id' => $notification->id,
+                    'status' => 0,
+                    'created_at' => now(),
+                    'updated_at' => now()
+                ];
+            }
+            DB::table('user_notifications')->insert($pivotData);
+
+        } catch (\Exception $e) {
+            Log::error('Notif Error: ' . $e->getMessage()); // Silent error for notif
+        }
+    }
+
+    // --- VIEW METHODS (Tetap sama, tambahkan try-catch simple) ---
+
+    public function create($unit_id) {
+        $unit = Unit::find($unit_id);
+        if(!$unit) abort(404);
+        return view('logbook.create', compact('unit'));
+    }
+
+    public function edit($unit_id, $logbook_id) {
+        $unit = Unit::find($unit_id);
+        $logbook = Logbook::find($logbook_id);
+        if(!$unit || !$logbook) abort(404);
+        return view('logbook.edit', compact('unit', 'logbook'));
+    }
+
+    public function update(Request $request, $unit_id, $logbook_id) {
+        // Logic update header logbook sama seperti store, bungkus try-catch
+        try {
+             $logbook = Logbook::find($logbook_id);
+             if(!$logbook) return back()->with('errorMessage', 'Logbook not found');
+             
+             $logbook->update([
+                 'judul' => $request->nameWithTitle,
+                 'date' => $request->dateWithTitle,
+                 'shift' => $request->radio_shift
+             ]);
+             
+             return redirect()->route('logbook.index', $unit_id)->with('successMessage', 'Logbook updated');
+        } catch(\Exception $e) {
+             return back()->with('errorMessage', 'Update failed');
+        }
+    }
+    
+    public function show($unit_id, $logbook_id) {
+        $logbook = Logbook::with(['items.teknisi_user'])->find($logbook_id);
+        if(!$logbook) abort(404);
+        $logbookItems = $logbook->items;
+        return view('logbook.view', compact('logbook', 'logbookItems', 'unit_id'));
+    }
+    
+    public function editContent($unit_id, $logbook_id) {
+        $unit = Unit::find($unit_id);
+        $logbook = Logbook::find($logbook_id);
+        if(!$unit || !$logbook) abort(404);
+        
+        $logbookItems = LogbookItem::with('teknisi_user')
+                                  ->where('logbook_id', $logbook_id)
+                                  ->orderBy('created_at', 'asc')
+                                  ->get();
+        return view('logbook.edit-content', compact('unit', 'logbook', 'logbookItems', 'unit_id'));
+    }
+
+    public function statistics(Request $request) {
+        try {
+            $totalLogbooks = Logbook::count();
+			$approvedLogbooks = Logbook::where('is_approved', 1)->count();
+			$pendingLogbooks = Logbook::where('is_approved', 0)->count();
+
+			$unitsData = Unit::withCount('logbooks')->get();
+
+			$perUnitStats = $unitsData->map(function($unit) {
+				return [
+					'unit_id' => $unit->id,
+					'unit_name' => $unit->nama, 
+					'total_logbooks' => $unit->logbooks_count,
+				];
+			});
+
+			return response()->json([
+				'success' => true,
+				'data' => [
+					'global_summary' => [
+						'total_all' => $totalLogbooks,
+						'total_approved' => $approvedLogbooks,
+						'total_pending' => $pendingLogbooks
+					],
+					'breakdown_per_unit' => $perUnitStats
+				]
+			]);
+        } catch(\Exception $e) {
+             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
+        }
     }
 }

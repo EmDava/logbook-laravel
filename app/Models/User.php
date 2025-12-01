@@ -2,22 +2,20 @@
 
 namespace App\Models;
 
+// 1. TAMBAHKAN IMPORT INI DI ATAS
+use Laravel\Sanctum\HasApiTokens; 
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
-use Illuminate\Database\Eloquent\Relations\HasMany; // Import class HasMany
+use Illuminate\Database\Eloquent\Relations\HasMany; 
+use Illuminate\Database\Eloquent\Relations\BelongsTo; 
 
 class User extends Authenticatable
 {
-    use Notifiable;
+    use HasApiTokens, Notifiable; 
 
     protected $table = 'users';
 
-    /**
-     * Menonaktifkan timestamps `created_at` dan `updated_at`.
-     * PASTIKAN tabel 'users' Anda tidak memiliki kolom ini.
-     * Jika ada, hapus baris ini.
-     */
-    public $timestamps = false;
+    public $timestamps = true;
 
     protected $fillable = [
         'name', 'gelar', 'username', 'email', 'password',
@@ -26,19 +24,13 @@ class User extends Authenticatable
         'phone_number', 'address', 'city', 'state', 'zip_code', 'joined'
     ];
 
-    /**
-     * Memberi tahu Laravel untuk selalu memperlakukan kolom ini sebagai objek tanggal.
-     * INI MEMPERBAIKI ERROR "format() on null".
-     */
     protected $casts = [
         'joined' => 'datetime',
     ];
 
-    // METHOD 'username()' SUDAH DIHAPUS UNTUK MEMPERBAIKI ERROR RELATIONSHIP
-
-    public function positions(): HasMany
+    public function position(): BelongsTo
     {
-        return $this->hasMany(Position::class);
+        return $this->belongsTo(Position::class, 'position', 'no');
     }
 
     public function notifications(): HasMany

@@ -25,7 +25,7 @@ class AccountController extends Controller
     public function security(Request $request)
     {
         $user = $request->user();
-        $recentDevices = $user->recentDevices()->take(5)->get();
+        $recentDevices = $user->recentDevices()->latest('last_login')->take(5)->get();
 
         return view('account.security', [
             'user' => $user,
